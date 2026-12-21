@@ -31,26 +31,6 @@ const dataModule = source => `data:text/javascript;base64,${Buffer.from(source).
 const cosmokitURL = dataModule(readArchive('dsh/node_modules/@deepseek-ai/cosmokit/lib/index.js'));
 const cordis = await import(dataModule(readArchive('dsh/node_modules/@deepseek-ai/cordis/lib/index.js')
   .replace('"@deepseek-ai/cosmokit"', JSON.stringify(cosmokitURL))));
-const shell = readArchive(findAsset(header));
-// The installed shell embeds SlotCore. Fail explicitly if its build format changes.
-const signatures = [
-  ['const du=Object.freeze([]);function PN', ';const RN=', 'AN'], // 0.2.2-rc.2
-  ['const b1=Object.freeze([]);var OI=class', ';const MI=', 'OI'], // 0.2.2-rc.1
-  ['const i1=Object.freeze([]);var SI=class', ';const jI=', 'SI'], // 0.2.1-rc.5
-];
-const [prefixMarker, suffixMarker, coreName] = signatures.find(([marker]) => shell.includes(marker)) ?? [];
-const start = prefixMarker ? shell.indexOf(prefixMarker) : -1;
-const end = suffixMarker ? shell.indexOf(suffixMarker, start) : -1;
-assert.ok(start >= 0 && end > start, 'Installed SlotCore extraction needs updating for this host version');
-const core = {queueMicrotask};
-vm.runInNewContext(`${shell.slice(start, end)};globalThis.SlotCore=${coreName};`, core);
-const slotModule = {
-  SlotCore: core.SlotCore,
-  SlotOwnershipError: class extends Error {},
-  StaleAuthorizationError: class extends Error {},
-  standardHookPropName: key => `use${key[0].toUpperCase()}${key.slice(1)}`,
-  resolveSlotLabel: label => typeof label === 'function' ? label() : label,
-};
 // React is intentionally a registration-only seam; no GUI/layout claims here.
 const React = {createContext: () => ({}), Component: class {}, createElement() {}};
 const dictionaries = {};
@@ -63,7 +43,7 @@ const windowListeners = new Set();
 const window = {addEventListener: (_, fn) => windowListeners.add(fn), removeEventListener: (_, fn) => windowListeners.delete(fn)};
 const require = name => {
   if (name === '@deepseek-ai/cordis') return cordis;
-  if (name === '@deepseek-ai/dsh-client-ui-slots') return slotModule;
+  if ((name === '@deepseek-ai/dsh-client-ui-slots' || name === '@deepseek-ai/dsh-client-ui-slots/client')) return slotModule;
   if (name === '@deepseek-ai/dsh-client-store') return {createSnapshotStore(initial) {
     let snapshot = initial;
     return {getSnapshot: () => snapshot, set: next => {snapshot = next;}, subscribe: () => () => {}};
@@ -78,6 +58,33 @@ function load(source) {
   }});
   return module.factory(require);
 }
+let slotModule;
+const slotsPath = 'dsh/node_modules/@deepseek-ai/dsh-client-ui-slots/lib/client.js';
+let packedSlots = header;
+for (const part of slotsPath.split('/')) packedSlots = packedSlots?.files?.[part];
+if (packedSlots) {
+  slotModule = load(readArchive(slotsPath));
+} else {
+  const shell = readArchive(findAsset(header));
+  const signatures = [
+    ['const du=Object.freeze([]);function PN', ';const RN=', 'AN'],
+    ['const b1=Object.freeze([]);var OI=class', ';const MI=', 'OI'],
+    ['const i1=Object.freeze([]);var SI=class', ';const jI=', 'SI'],
+  ];
+  const [prefixMarker, suffixMarker, coreName] = signatures.find(([marker]) => shell.includes(marker)) ?? [];
+  const start = prefixMarker ? shell.indexOf(prefixMarker) : -1;
+  const end = suffixMarker ? shell.indexOf(suffixMarker, start) : -1;
+  assert.ok(start >= 0 && end > start, 'Installed SlotCore extraction needs updating for this host version');
+  const core = {queueMicrotask};
+  vm.runInNewContext(`${shell.slice(start, end)};globalThis.SlotCore=${coreName};`, core);
+  slotModule = {
+    SlotCore: core.SlotCore,
+    SlotOwnershipError: class extends Error {},
+    StaleAuthorizationError: class extends Error {},
+    standardHookPropName: key => `use${key[0].toUpperCase()}${key.slice(1)}`,
+    resolveSlotLabel: label => typeof label === 'function' ? label() : label,
+  };
+}
 const renderer = load(readArchive('dsh/node_modules/@deepseek-ai/dsh-client-ui-renderer/lib/client.js'));
 const native = load(readArchive('dsh/node_modules/@deepseek-ai/dsh-client-ui-sidebar/lib/client.js'));
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
@@ -91,7 +98,11 @@ const patchStart = include.indexOf('function ' + patchName + '(');
 const patchEnd = include.indexOf('\n}', patchStart) + 2;
 assert.ok(patchStart >= 0 && patchEnd > patchStart, 'Cannot extract installed patch composition');
 const patchContext = {structuredClone};
-vm.runInNewContext(`${include.slice(patchStart, patchEnd)};globalThis.compose=${patchName}`, patchContext);
+const indexedPatches = include.slice(patchStart, patchEnd).includes('new PatchIndex(');
+const composeStart = indexedPatches ? include.indexOf('function ensureIds(') : patchStart;
+assert.ok(composeStart >= 0 && composeStart <= patchStart);
+vm.runInNewContext(`${include.slice(composeStart, patchEnd)};
+  globalThis.compose=(...args)=>{const result=${patchName}(...args);return Array.isArray(result)?result:result.data;}`, patchContext);
 const nativeRow = {id: 'ui-sidebar', name: '@deepseek-ai/dsh-client-ui-sidebar'};
 const warnings = [];
 const composed = patchContext.compose([nativeRow], yamlContext.exports.load(patch), (...args) => warnings.push(args));
@@ -116,6 +127,8 @@ console.log('PASS: enable and recovery overlays each keep exactly one active sid
 async function setup() {
   const ctx = new cordis.Context();
   ctx.reflect.provide('locale', locale);
+  ctx.reflect.provide('modules', {});
+
   ctx.reflect.provide('layout', {});
   ctx.reflect.provide('uiWorkspace', {});
   ctx.reflect.provide('shortcuts', {catalog: {}});
